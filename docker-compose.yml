@@ -17,6 +17,10 @@ services:
       ENABLE_LOGGING: ${ENABLE_LOGGING:-false}
       RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-100}
       PERSONAL_KEY_TTL_DAYS: ${PERSONAL_KEY_TTL_DAYS:-180}
+      # Memory caps: lower them on small Droplets (see .env.example).
+      PARSE_WORKER_MAX_MEMORY_MB: ${PARSE_WORKER_MAX_MEMORY_MB:-2048}
+      MAX_FILE_DOWNLOAD_SIZE: ${MAX_FILE_DOWNLOAD_SIZE:-104857600}
+      MAX_INLINE_DOWNLOAD_SIZE: ${MAX_INLINE_DOWNLOAD_SIZE:-10485760}
     volumes:
       - connector-data:/data
     expose:
