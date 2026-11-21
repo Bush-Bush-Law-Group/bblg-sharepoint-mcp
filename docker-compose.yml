@@ -1,0 +1,43 @@
+# Hosted SharePoint connector + Caddy (automatic HTTPS from Let's Encrypt).
+# Settings come from .env next to this file (copy .env.example). See DEPLOY.md.
+services:
+  sharepoint-mcp:
+    build: .
+    image: bblg-sharepoint-mcp:latest
+    restart: unless-stopped
+    environment:
+      PUBLIC_BASE_URL: https://${PUBLIC_HOST:?set PUBLIC_HOST in .env}
+      TENANT_ID: ${TENANT_ID:?set TENANT_ID in .env}
+      CLIENT_ID: ${CLIENT_ID:?set CLIENT_ID in .env}
+      DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:?set DATA_ENCRYPTION_KEY in .env}
+      OAUTH_CLIENT_SECRET: ${OAUTH_CLIENT_SECRET:-}
+      # Grok Bot auto-declines MCP confirmation forms, so writes run unconfirmed (as in bblg-mcp-config.json).
+      CONFIRM_WRITES: ${CONFIRM_WRITES:-false}
+      ENABLE_AUDIT_LOG: ${ENABLE_AUDIT_LOG:-true}
+      ENABLE_LOGGING: ${ENABLE_LOGGING:-false}
+      RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-100}
+      PERSONAL_KEY_TTL_DAYS: ${PERSONAL_KEY_TTL_DAYS:-180}
+    volumes:
+      - connector-data:/data
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - sharepoint-mcp
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:?set PUBLIC_HOST in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  connector-data:
+  caddy-data:
+  caddy-config:

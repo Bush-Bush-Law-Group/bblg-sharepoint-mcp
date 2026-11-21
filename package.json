@@ -1,7 +1,7 @@
 {
   "name": "@iimransarwar/sharepoint-mcp",
-  "version": "0.1.4-bblg.1",
-  "description": "SharePoint MCP is a Model Context Protocol (MCP) server for Microsoft Graph with enhanced search, metadata extraction, pagination, and caching. (Bush & Bush Law Group fork: adds file download)",
+  "version": "0.2.0-bblg.1",
+  "description": "SharePoint MCP is a Model Context Protocol (MCP) server for Microsoft Graph with enhanced search, metadata extraction, pagination, and caching. (Bush & Bush Law Group fork: adds file download and a hosted HTTP mode with per-user OAuth)",
   "license": "MIT",
   "author": "Imran Sarwar",
   "main": "build/main.js",
@@ -22,7 +22,8 @@
     "build": "tsc",
     "build:unix": "tsc && chmod 755 build/main.js",
     "start": "node build/main.js",
-    "test": "npm run build && node --experimental-vm-modules node_modules/.bin/jest",
+    "start:http": "MCP_TRANSPORT=http node build/main.js",
+    "test": "node test/unit.mjs && node test/http-oauth.mjs && node test/stdio-smoke.mjs",
     "test:coverage": "npm run build && node --experimental-vm-modules node_modules/.bin/jest --coverage"
   },
   "files": [
@@ -41,6 +42,7 @@
     "@azure/msal-node-extensions": "^5.5.1",
     "@microsoft/microsoft-graph-client": "^3.0.7",
     "@modelcontextprotocol/sdk": "^1.32.1",
+    "express": "^5.1.0",
     "isomorphic-fetch": "^3.0.0",
     "jsonwebtoken": "^9.0.3",
     "jwks-rsa": "^4.1.0",

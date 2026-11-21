@@ -12,7 +12,7 @@ import { microsoftGraphSchema, setAccessTokenSchema, getAuthStatusSchema, addGra
 import { zeroTrustMonitor } from "./zero-trust-monitor.js";
 import { tokenRevocationManager } from "./token-revocation.js";
 import { emergencyControls } from "./emergency-controls.js";
-import { policyGuard, graphMethodVerb, siteFilesVerb, listsVerb } from "./policy-guard.js";
+import { policyGuard as basePolicyGuard, graphMethodVerb, siteFilesVerb, listsVerb } from "./policy-guard.js";
 import { createGraphClient, assertRequestOrigin, AZURE_MANAGEMENT_ORIGIN } from "./graph-client.js";
 import { computeHealth } from "./health.js";
 import { replaceFileContent, decodeContent, describeContent } from "./file-content.js";
@@ -79,10 +79,6 @@ function validateODataFilter(filter) {
     }
     return filter;
 }
-// Continuation state for site-discovery paging: bounded (LRU, 100 result sets) and expiring (15 min).
-const paginationCache = new PaginationCache();
-// Cache for site lookups (5 minute TTL)
-const siteCache = new SimpleCache(300);
 // Request throttler to prevent API overload
 const requestThrottler = new RequestThrottler(readPositiveInt('MAX_CONCURRENT_REQUESTS', 10, { min: 1, max: 100 }), readPositiveInt('REQUEST_DELAY_MS', 100, { min: 0, max: 60_000 }));
 /**
@@ -90,32 +86,12 @@ const requestThrottler = new RequestThrottler(readPositiveInt('MAX_CONCURRENT_RE
  * throttler slot only while it is in flight (backoff sleeps happen outside the slot).
  */
 const throttledRetry = createThrottledRetry(requestThrottler);
-// Clean up expired continuation entries every 5 minutes
-const paginationCleanup = setInterval(() => paginationCache.sweep(), 5 * 60 * 1000);
-paginationCleanup.unref();
 // Set up global fetch for the Microsoft Graph client
 global.fetch = fetch;
 // Create server instance
 // Single source of truth for the version reported anywhere.
 const SERVER_VERSION = createRequire(import.meta.url)("../package.json").version;
-const server = new McpServer({
-    name: "sharepoint-mcp",
-    version: SERVER_VERSION,
-});
-logger.info("Starting SharePoint MCP Server (v0.2.0 - Token-Based Auth Support)");
-// Initialize authentication and clients
-let authManager = null;
-let graphClient = null;
-// One EnhancedSharePointOperations (search, paginator, cache and its timer) per Graph client,
-// rebuilt only when the client is replaced, instead of one per search/list call.
-let enhancedOps = null;
-function getEnhancedOps(client) {
-    if (enhancedOps && enhancedOps.client === client)
-        return enhancedOps.ops;
-    enhancedOps?.ops.dispose();
-    enhancedOps = { client, ops: createEnhancedSharePointOperations(client) };
-    return enhancedOps.ops;
-}
+logger.info(`Starting SharePoint MCP Server ${SERVER_VERSION}`);
 // Write confirmation policy. CONFIRM_WRITES=elicit (default) needs an elicitation-capable client;
 // 'token' opts into the two-step confirmToken fallback; 'false' disables confirmation for
 // unattended runs. An unknown value throws here: a misconfigured gate must not pick a mode.
@@ -126,27 +102,9 @@ if (confirmOptions.mode === 'false') {
 else if (confirmOptions.mode === 'token') {
     logger.warn('CONFIRM_WRITES=token: when the client cannot prompt the user, the model that requested a write may confirm it by echoing the preview token');
 }
-// Adapter over the MCP elicitation capability; null-safe when the client lacks it.
-const elicitor = {
-    supported: () => !!server.server.getClientCapabilities()?.elicitation,
-    ask: (message, requestedSchema) => server.server.elicitInput({ message, requestedSchema: requestedSchema }),
-};
-/** Resolves a drive item into the compact shape shown in previews. */
-async function resolveFileTarget(siteId, fileId) {
-    const item = await throttledRetry(() => graphClient.api(`/sites/${siteId}/drive/items/${fileId}`).select('id,name,webUrl,size,folder,file,parentReference,lastModifiedDateTime').get());
-    return {
-        id: item.id, name: item.name, size: item.size,
-        kind: item.folder ? 'folder' : 'file',
-        path: item.parentReference?.path?.replace('/drive/root:', '') || '/',
-        lastModified: item.lastModifiedDateTime,
-    };
-}
 function compact(obj) {
     return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined && v !== null && v !== ''));
 }
-// Startup authentication progress, readable via get-auth-status and health-check while an
-// interactive sign-in is still pending.
-let authInitialization = { state: 'pending' };
 // Check USE_GRAPH_BETA environment variable
 const useGraphBeta = process.env.USE_GRAPH_BETA !== 'false'; // Default to true unless explicitly set to 'false'
 const defaultGraphApiVersion = getDefaultGraphApiVersion();
@@ -165,6 +123,62 @@ function addSecurityHeaders(response) {
         response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
     }
     return response;
+}
+/**
+ * Builds one MCP server with every tool registered.
+ *
+ * stdio mode builds one for the whole process and supplies the credential later through setAuth().
+ * HTTP mode (MCP_TRANSPORT=http, see http-server.js) builds one per MCP session, bound to that
+ * session's signed-in Microsoft user: `authManager`, `graphClient` and every cache below are local to
+ * this call, so nothing one user resolves or caches is ever visible to another.
+ *
+ * options: { authManager?, graphClient?, authInitialization?, subject? (rate-limit key), hosted? }
+ * The function body below is the original tool code, deliberately not re-indented.
+ */
+export function createMcpServer(options = {}) {
+const server = new McpServer({
+    name: "sharepoint-mcp",
+    version: SERVER_VERSION,
+});
+let authManager = options.authManager ?? null;
+let graphClient = options.graphClient ?? null;
+// Startup authentication progress, readable via get-auth-status and health-check while an
+// interactive sign-in is still pending.
+let authInitialization = options.authInitialization ?? { state: 'pending' };
+const hosted = options.hosted === true;
+// Continuation state for site-discovery paging: bounded (LRU, 100 result sets) and expiring (15 min).
+const paginationCache = new PaginationCache();
+// Cache for site lookups (5 minute TTL)
+const siteCache = new SimpleCache(300);
+// Clean up expired continuation entries every 5 minutes
+const paginationCleanup = setInterval(() => paginationCache.sweep(), 5 * 60 * 1000);
+paginationCleanup.unref();
+// One rate-limit bucket per signed-in user in HTTP mode; one per process in stdio mode.
+const policyGuard = { enforce: (request) => basePolicyGuard.enforce({ ...request, subject: options.subject }) };
+// One EnhancedSharePointOperations (search, paginator, cache and its timer) per Graph client,
+// rebuilt only when the client is replaced, instead of one per search/list call.
+let enhancedOps = null;
+function getEnhancedOps(client) {
+    if (enhancedOps && enhancedOps.client === client)
+        return enhancedOps.ops;
+    enhancedOps?.ops.dispose();
+    enhancedOps = { client, ops: createEnhancedSharePointOperations(client) };
+    return enhancedOps.ops;
+}
+// Adapter over the MCP elicitation capability; null-safe when the client lacks it.
+const elicitor = {
+    supported: () => !!server.server.getClientCapabilities()?.elicitation,
+    ask: (message, requestedSchema) => server.server.elicitInput({ message, requestedSchema: requestedSchema }),
+};
+/** Resolves a drive item into the compact shape shown in previews. */
+async function resolveFileTarget(siteId, fileId) {
+    const item = await throttledRetry(() => graphClient.api(`/sites/${siteId}/drive/items/${fileId}`).select('id,name,webUrl,size,folder,file,parentReference,lastModifiedDateTime').get());
+    return {
+        id: item.id, name: item.name, size: item.size,
+        kind: item.folder ? 'folder' : 'file',
+        path: item.parentReference?.path?.replace('/drive/root:', '') || '/',
+        lastModified: item.lastModifiedDateTime,
+    };
 }
 server.tool("microsoft-graph", "A versatile tool to interact with Microsoft APIs including Microsoft Graph (Entra) and Azure Resource Management. IMPORTANT: For Graph API GET requests using advanced query parameters ($filter, $count, $search, $orderby), you are ADVISED to set 'consistencyLevel: \"eventual\"'.", microsoftGraphSchema, async (params) => {
     const { apiType, path, method, apiVersion, subscriptionId, queryParams, body, graphApiVersion, fetchAll, consistencyLevel, confirm, confirmToken, saveToPath, overwrite, downloadEncoding } = params;
@@ -736,7 +750,9 @@ server.tool("get-auth-status", "Check the current authentication status and mode
                         pendingAuth,
                         loginRequired: tokenStatus.loginRequired ?? false,
                         hint: tokenStatus.loginRequired
-                            ? "No saved Microsoft session. Run the 'login' tool once to sign in; other server instances will reuse the result."
+                            ? (hosted
+                                ? "Your Microsoft sign-in for this connector is missing or expired. Reconnect the connector in Grok Bot, or sign in again at the connector's /connect page."
+                                : "No saved Microsoft session. Run the 'login' tool once to sign in; other server instances will reuse the result.")
                             : undefined,
                         initialization: authInitialization,
                         zeroTrust: zeroTrustStatus,
@@ -841,7 +857,7 @@ async () => {
             tokenStatus,
             initialization: authInitialization,
             emergency: { mode: emergencyStatus.mode, isActive: emergencyStatus.isActive },
-            rateLimitRemaining: rateLimiter.getRemainingRequests(getClientIdentifier({})),
+            rateLimitRemaining: rateLimiter.getRemainingRequests(options.subject ?? getClientIdentifier({})),
             revocation: { totalRevoked: revocationStats.totalRevoked, activeRevocations: revocationStats.activeRevocations },
             zeroTrust: { mode: ztStats.mode, level: ztStats.level, dataPoints: ztStats.baselineDataPoints },
             // The probe is a resource access like any other: it goes through the policy guard and
@@ -894,7 +910,11 @@ server.tool("add-graph-permission", "Request additional Microsoft Graph permissi
             const currentMode = authManager?.getAuthMode() || "Not initialized";
             const clientId = process.env.CLIENT_ID;
             let errorMessage = `Error: add-graph-permission tool is only available in interactive authentication mode. Current mode: ${currentMode}.\n\n`;
-            if (currentMode === AuthMode.ClientCredentials) {
+            if (hosted) {
+                errorMessage = `This hosted connector signs you in through its own Microsoft sign-in, using the permissions granted to the Entra app registration${clientId ? ` (Client ID: ${clientId})` : ''}.\n` +
+                    `To add ${scopes.join(', ')}: ask IT to add the delegated permission(s) to that app and grant admin consent, then run the 'logout' tool and reconnect the connector in Grok Bot (or sign in again at the connector's /connect page).`;
+            }
+            else if (currentMode === AuthMode.ClientCredentials) {
                 errorMessage += `📋 To add permissions in Client Credentials mode:\n`;
                 errorMessage += `1. Open the Microsoft Entra admin center (https://entra.microsoft.com)\n`;
                 errorMessage += `2. Navigate to Applications > App registrations\n`;
@@ -3033,8 +3053,37 @@ async function handleLists(params, _extra, ctx) {
         });
     }
 }
-// Start the server with stdio transport
+return {
+    server,
+    /** stdio mode: hands the credential to the tools once startup authentication has run. */
+    setAuth(update) {
+        if ('authManager' in update)
+            authManager = update.authManager;
+        if ('graphClient' in update)
+            graphClient = update.graphClient;
+        if ('authInitialization' in update)
+            authInitialization = update.authInitialization;
+    },
+    /** Releases this instance's caches and timers (HTTP mode, when its session ends). */
+    dispose() {
+        clearInterval(paginationCleanup);
+        paginationCache.clear();
+        siteCache.dispose();
+        enhancedOps?.ops.dispose();
+        enhancedOps = null;
+    },
+};
+}
+// Start the server: stdio by default, HTTP (hosted, per-user OAuth) with MCP_TRANSPORT=http.
 async function main() {
+    if ((process.env.MCP_TRANSPORT ?? 'stdio').toLowerCase() === 'http') {
+        // Hosted mode has its own required configuration (see http-server.js); the stdio auth-mode
+        // checks below do not apply because every user signs in through the connector's OAuth.
+        await Promise.all([emergencyControls.ready(), tokenRevocationManager.ready()]);
+        const { startHttpServer } = await import("./http-server.js");
+        await startHttpServer({ createMcpServer, version: SERVER_VERSION });
+        return;
+    }
     // Validate security configuration
     const configValidation = SecurityConfigValidator.validateConfiguration();
     if (!configValidation.valid) {
@@ -3141,12 +3190,13 @@ async function main() {
         certificatePath,
         certificatePassword
     };
-    authManager = new AuthManager(authConfig);
+    const authManager = new AuthManager(authConfig);
+    const instance = createMcpServer({ authManager });
     // Connect the transport BEFORE authenticating. Interactive sign-in can block for minutes
     // waiting on a browser or a device code, and the device code is only reachable through the
     // get-auth-status tool, so the server must already be answering tool calls.
     const transport = new StdioServerTransport();
-    await server.connect(transport);
+    await instance.server.connect(transport);
     // Persisted emergency mode and the local revocation list must be in memory before any
     // credential exists that a tool could use. The policy guard also awaits the emergency state
     // itself, so a tool call arriving during this window still sees a persisted shutdown.
@@ -3155,8 +3205,7 @@ async function main() {
     // credential holder, so set-access-token can complete the sign-in later.
     try {
         await authManager.initialize();
-        graphClient = createGraphClient(authManager.getGraphAuthProvider());
-        authInitialization = { state: 'ready' };
+        instance.setAuth({ graphClient: createGraphClient(authManager.getGraphAuthProvider()), authInitialization: { state: 'ready' } });
         if (authMode === AuthMode.ClientProvidedToken && !initialAccessToken) {
             logger.info("Started in client token mode without a token. Use set-access-token to authenticate.");
         }
@@ -3166,11 +3215,15 @@ async function main() {
     }
     catch (error) {
         // Stay up in a logged-out state so the client can read the failure via get-auth-status.
-        authInitialization = { state: 'failed', error: error?.message ?? String(error) };
+        instance.setAuth({ authInitialization: { state: 'failed', error: error?.message ?? String(error) } });
         logger.error("Authentication initialization failed; server remains available in logged-out state", error);
     }
 }
 main().catch((error) => {
+    // In HTTP mode stderr is the container log; in stdio mode it stays silent as before.
+    if ((process.env.MCP_TRANSPORT ?? 'stdio').toLowerCase() === 'http') {
+        process.stderr.write(`[sharepoint-mcp] Fatal: ${error?.message ?? error}\n`);
+    }
     logger.error("Fatal error in main():", error);
     logger.error("Fatal error in main()", error);
     process.exit(1);

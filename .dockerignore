@@ -1,0 +1,11 @@
+node_modules
+.git
+.env
+.env.*
+!.env.example
+test/out-*
+*.enc
+Dockerfile
+docker-compose.yml
+Caddyfile
+DEPLOY.md

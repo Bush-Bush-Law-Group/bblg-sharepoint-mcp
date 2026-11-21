@@ -40,7 +40,8 @@ export class PolicyGuard {
         if (emergencyBlock) {
             this.deny(tool, verb, resource, "emergency", emergencyBlock);
         }
-        const clientId = getClientIdentifier({});
+        // HTTP mode passes the signed-in user as `subject`, so each person gets their own bucket.
+        const clientId = request.subject ?? getClientIdentifier({});
         if (!this.deps.rateLimiter.isAllowed(clientId)) {
             const remaining = this.deps.rateLimiter.getRemainingRequests(clientId);
             this.deny(tool, verb, resource, "rate_limit", `Rate limit exceeded. Please wait before making more requests. Remaining requests: ${remaining}`);

@@ -1,6 +1,23 @@
-# sharepoint-mcp 0.1.4-bblg.1 (Bush & Bush Law Group fork of @iimransarwar/sharepoint-mcp 0.1.3)
+# sharepoint-mcp 0.2.0-bblg.1 (Bush & Bush Law Group fork of @iimransarwar/sharepoint-mcp 0.1.3)
 
 Upstream publishes only the compiled build (no repository field on npm), so this fork patches build/.
+
+## 0.2.0-bblg.1: hosted mode for Grok Bot (branch `docker-deploy`)
+
+`MCP_TRANSPORT=http` runs the connector as a remote MCP server (Streamable HTTP) with per-user Microsoft sign-in. Deployment steps are in [DEPLOY.md](DEPLOY.md).
+
+- **New files**
+  - `build/http-server.js`: Express app, `/mcp` endpoint, one MCP session per user.
+  - `build/oauth-provider.js`: the connector's own OAuth 2.1 authorization server for MCP clients, with dynamic client registration and PKCE. It accepts Grok's `cursor://…` and `https://cursor.com/agents/mcp/oauth/callback` redirects.
+  - `build/entra-upstream.js`: Microsoft sign-in (auth code + PKCE, public client).
+  - `build/delegated-auth.js`: per-user token source that stands in for AuthManager.
+  - `build/secure-store.js`: AES-256-GCM store on disk.
+  - `build/request-context.js`: puts the acting user in the audit log.
+- **`/connect` page:** signs a person in and gives them a personal Bearer key, for clients that can only send a static header.
+- **`main.js`:** the tool code is now inside `createMcpServer(options)`. stdio mode builds one instance as before. HTTP mode builds one per session, so credentials and caches are never shared between users. The rate limit is per user in HTTP mode.
+- **Packaging:** `Dockerfile`, `docker-compose.yml` (adds Caddy for automatic HTTPS) and `.env.example`.
+- **Tests:** `npm test` runs `test/unit.mjs`, `test/http-oauth.mjs` (offline end-to-end against a fake Entra) and `test/stdio-smoke.mjs`. `test/live-hosted.mjs` is a read-only live check that needs a real sign-in.
+- **stdio mode** (the `bblg-mcp-config.json` setup below) is unchanged.
 
 
 ## BBLG firm setup: per-user sign-in only (Nov 18, 2026)

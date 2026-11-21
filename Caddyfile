@@ -1,0 +1,8 @@
+# Caddy obtains and renews the HTTPS certificate for PUBLIC_HOST automatically.
+{$PUBLIC_HOST} {
+	encode gzip
+	reverse_proxy sharepoint-mcp:8080 {
+		# MCP responses can be server-sent event streams: pass them through unbuffered.
+		flush_interval -1
+	}
+}
