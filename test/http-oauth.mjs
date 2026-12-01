@@ -25,9 +25,32 @@ const sha256url = (s) => b64u(crypto.createHash("sha256").update(s).digest());
 let step = 0;
 const ok = (label) => console.log(`  ok ${++step} - ${label}`);
 // ---------- fake Entra ----------
-const entra = { nextUser: "alice", codes: new Map(), refresh: new Map(), refreshCalls: 0 };
+const entra = { nextUser: "alice", codes: new Map(), refresh: new Map(), refreshCalls: 0, devices: new Map(), devicePolls: 0 };
+/** What a person does at microsoft.com/devicelogin: enter the code and sign in (or decline). */
+entra.enterDeviceCode = (userCode, userName, decline = false) => {
+    const device = [...entra.devices.values()].find((d) => d.userCode === userCode);
+    assert.ok(device, `device code ${userCode} was issued`);
+    if (decline) device.declined = true;
+    else device.user = userName;
+};
 const fakeEntra = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://x");
+    if (url.pathname === `/${TENANT}/oauth2/v2.0/devicecode` && req.method === "POST") {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        const form = new URLSearchParams(body);
+        assert.equal(form.get("client_id"), CLIENT);
+        assert.match(form.get("scope"), /offline_access/);
+        assert.equal(form.get("client_secret"), null);
+        const deviceCode = `entra-device-${crypto.randomUUID()}`;
+        const userCode = crypto.randomBytes(4).toString("hex").toUpperCase();
+        entra.devices.set(deviceCode, { userCode, user: null, declined: false });
+        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+            device_code: deviceCode, user_code: userCode, verification_uri: "https://microsoft.com/devicelogin",
+            expires_in: 900, interval: 1, message: `To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code ${userCode} to authenticate.`,
+        }));
+        return;
+    }
     if (url.pathname === `/${TENANT}/oauth2/v2.0/authorize`) {
         const q = url.searchParams;
         assert.equal(q.get("client_id"), CLIENT);
@@ -55,6 +78,17 @@ const fakeEntra = http.createServer(async (req, res) => {
             }
             userName = record.user;
         }
+        else if (form.get("grant_type") === "urn:ietf:params:oauth:grant-type:device_code") {
+            entra.devicePolls++;
+            const device = entra.devices.get(form.get("device_code"));
+            const error = !device ? "expired_token" : device.declined ? "authorization_declined" : !device.user ? "authorization_pending" : null;
+            if (error) {
+                res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error, error_description: `AADSTS: ${error}` }));
+                return;
+            }
+            entra.devices.delete(form.get("device_code"));
+            userName = device.user;
+        }
         else if (form.get("grant_type") === "refresh_token") {
             entra.refreshCalls++;
             userName = entra.refresh.get(form.get("refresh_token"));
@@ -71,7 +105,7 @@ const fakeEntra = http.createServer(async (req, res) => {
             token_type: "Bearer", expires_in: 3600, scope: "https://graph.microsoft.com/User.Read https://graph.microsoft.com/Files.ReadWrite.All",
             access_token: jwt({ aud: "https://graph.microsoft.com", tid: TENANT, oid: u.oid, scp: "User.Read Files.ReadWrite.All Sites.ReadWrite.All" }),
             refresh_token: refreshToken,
-            ...(form.get("grant_type") === "authorization_code" ? { id_token: jwt({ aud: CLIENT, tid: TENANT, oid: u.oid, preferred_username: u.preferred_username, name: u.name }) } : {}),
+            ...(form.get("grant_type") !== "refresh_token" ? { id_token: jwt({ aud: CLIENT, tid: TENANT, oid: u.oid, preferred_username: u.preferred_username, name: u.name }) } : {}),
         }));
         return;
     }
@@ -84,9 +118,10 @@ const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bblg-http-test-"));
 const port = 38000 + Math.floor(Math.random() * 1000);
 const base = `http://localhost:${port}`;
 const key = crypto.randomBytes(32).toString("base64");
-function startServer(encryptionKey = key) {
+function startServer(encryptionKey = key, extraEnv = { SIGN_IN_METHOD: "redirect" }) {
     const child = spawn(process.execPath, [path.join(root, "build/main.js")], {
         env: {
+            ...extraEnv,
             PATH: process.env.PATH, HOME: dataDir, MCP_TRANSPORT: "http", PORT: String(port), HOST: "127.0.0.1",
             PUBLIC_BASE_URL: base, TENANT_ID: TENANT, CLIENT_ID: CLIENT, DATA_ENCRYPTION_KEY: encryptionKey,
             DATA_DIR: path.join(dataDir, "data"), ENTRA_AUTHORITY_HOST: `http://127.0.0.1:${entraPort}`,
@@ -266,7 +301,80 @@ try {
     const refused = await server.ready.then(() => null, (e) => e);
     assert.ok(refused && refused.exitCode !== 0 && /Cannot decrypt/.test(refused.output), "wrong key refused");
     ok("a wrong DATA_ENCRYPTION_KEY stops startup instead of wiping the store");
-    console.log(`hosted mode e2e passed (${step} checks, ${entra.refreshCalls} Microsoft refreshes)`);
+    // ---------- device-code sign-in (the default SIGN_IN_METHOD) ----------
+    console.log("device-code sign-in (default)");
+    server = startServer(key, {});
+    await server.ready;
+    assert.match(server.output(), /Microsoft sign-in: device code/);
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const pageOf = async (url) => {
+        const r = await fetch(url, { redirect: "manual" });
+        return { status: r.status, location: r.headers.get("location"), body: await r.text() };
+    };
+    const userCodeIn = (html) => html.match(/class="code">([A-F0-9]+)</)?.[1];
+    async function grokAuthorize(redirectUri = GROK_REDIRECTS[0]) {
+        const client = await (await fetch(`${base}/register`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ client_name: "Grok Bot", redirect_uris: GROK_REDIRECTS, token_endpoint_auth_method: "none" }) })).json();
+        const verifier = b64u(crypto.randomBytes(32));
+        const authorize = new URL(`${base}/authorize`);
+        authorize.search = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: redirectUri, code_challenge: sha256url(verifier), code_challenge_method: "S256", state: "grok-state-1" }).toString();
+        const res = await pageOf(authorize.href);
+        assert.equal(res.status, 302);
+        assert.ok(res.location.startsWith(`${base}/signin/dc_`), res.location);
+        return { client, verifier, redirectUri, signinUrl: res.location };
+    }
+    const dcFlow = await grokAuthorize();
+    const firstPage = await pageOf(dcFlow.signinUrl);
+    const dcUserCode = userCodeIn(firstPage.body);
+    assert.equal(firstPage.status, 200);
+    assert.ok(dcUserCode, "user code shown");
+    assert.ok(firstPage.body.includes("https://microsoft.com/devicelogin"));
+    assert.match(firstPage.body, /http-equiv="refresh"/);
+    ok("Grok's /authorize opens the connector's sign-in page showing a Microsoft device code");
+    const pollsBefore = entra.devicePolls;
+    assert.equal((await pageOf(dcFlow.signinUrl)).status, 200);
+    assert.equal(entra.devicePolls, pollsBefore, "no poll inside Microsoft's interval");
+    ok("refreshing the page within Microsoft's poll interval doesn't poll Microsoft again");
+    entra.enterDeviceCode(dcUserCode, "alice");
+    await sleep(1100);
+    const dcDone = await pageOf(dcFlow.signinUrl);
+    assert.equal(dcDone.status, 302);
+    const dcBack = new URL(dcDone.location);
+    assert.equal(`${dcBack.protocol}//${dcBack.host}${dcBack.pathname}`, GROK_REDIRECTS[0]);
+    assert.equal(dcBack.searchParams.get("state"), "grok-state-1");
+    const dcTokenRes = await fetch(`${base}/token`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "authorization_code", code: dcBack.searchParams.get("code"), code_verifier: dcFlow.verifier, client_id: dcFlow.client.client_id, redirect_uri: dcFlow.redirectUri }).toString() });
+    assert.equal(dcTokenRes.status, 200);
+    const dcTokens = await dcTokenRes.json();
+    const dcSession = await openSession(dcTokens.access_token);
+    assert.equal(statusOf(await callTool(dcTokens.access_token, dcSession, "get-auth-status")).tokenStatus.account, "alice@bblg.test");
+    ok("once the code is entered, the page returns to Grok with a code that works as alice");
+    assert.equal((await pageOf(dcFlow.signinUrl)).status, 400);
+    ok("a finished sign-in page can't be reused");
+    const connectStart = await pageOf(`${base}/connect`);
+    assert.equal(connectStart.status, 302);
+    const keyFlowPage = await pageOf(connectStart.location);
+    entra.enterDeviceCode(userCodeIn(keyFlowPage.body), "bob");
+    await sleep(1100);
+    const keyDone = await pageOf(connectStart.location);
+    assert.equal(keyDone.status, 200);
+    const bobKey = keyDone.body.match(/bmpk_[A-Za-z0-9_-]+/)?.[0];
+    assert.ok(bobKey, "personal key shown");
+    const bobKeySession = await openSession(bobKey);
+    assert.equal(statusOf(await callTool(bobKey, bobKeySession, "get-auth-status")).tokenStatus.account, "bob@bblg.test");
+    ok("/connect with device code gives bob a personal key that works");
+    const declined = await grokAuthorize();
+    entra.enterDeviceCode(userCodeIn((await pageOf(declined.signinUrl)).body), null, true);
+    await sleep(1100);
+    const declinedDone = await pageOf(declined.signinUrl);
+    assert.equal(declinedDone.status, 302);
+    const declinedBack = new URL(declinedDone.location);
+    assert.equal(declinedBack.searchParams.get("error"), "access_denied");
+    assert.equal(declinedBack.searchParams.get("state"), "grok-state-1");
+    ok("declining at Microsoft sends access_denied back to Grok");
+    let lastConnect;
+    for (let i = 0; i < 10; i++) lastConnect = await pageOf(`${base}/connect`);
+    assert.equal(lastConnect.status, 429);
+    ok("/connect is rate limited per IP (10 per 15 minutes)");
+    console.log(`hosted mode e2e passed (${step} checks, ${entra.refreshCalls} Microsoft refreshes, ${entra.devicePolls} device-code polls)`);
 }
 catch (error) {
     console.error(error);

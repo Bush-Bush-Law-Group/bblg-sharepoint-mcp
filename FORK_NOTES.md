@@ -13,6 +13,7 @@ Upstream publishes only the compiled build (no repository field on npm), so this
   - `build/delegated-auth.js`: per-user token source that stands in for AuthManager.
   - `build/secure-store.js`: AES-256-GCM store on disk.
   - `build/request-context.js`: puts the acting user in the audit log.
+- **Microsoft sign-in:** device code by default (`SIGN_IN_METHOD=device_code`), so the Entra app needs no new redirect URI. The connector's `/signin/<id>` page shows the code and continues once Microsoft confirms. `SIGN_IN_METHOD=redirect` switches to authorization code + PKCE via `/oauth/callback`, which must first be registered in Entra.
 - **`/connect` page:** signs a person in and gives them a personal Bearer key, for clients that can only send a static header.
 - **`main.js`:** the tool code is now inside `createMcpServer(options)`. stdio mode builds one instance as before. HTTP mode builds one per session, so credentials and caches are never shared between users. The rate limit is per user in HTTP mode.
 - **Packaging:** `Dockerfile`, `docker-compose.yml` (adds Caddy for automatic HTTPS) and `.env.example`.

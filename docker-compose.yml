@@ -10,6 +10,8 @@ services:
       TENANT_ID: ${TENANT_ID:?set TENANT_ID in .env}
       CLIENT_ID: ${CLIENT_ID:?set CLIENT_ID in .env}
       DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:?set DATA_ENCRYPTION_KEY in .env}
+      # device_code (default; no Entra change) or redirect (register https://PUBLIC_HOST/oauth/callback first).
+      SIGN_IN_METHOD: ${SIGN_IN_METHOD:-device_code}
       OAUTH_CLIENT_SECRET: ${OAUTH_CLIENT_SECRET:-}
       # Grok Bot auto-declines MCP confirmation forms, so writes run unconfirmed (as in bblg-mcp-config.json).
       CONFIRM_WRITES: ${CONFIRM_WRITES:-false}

@@ -5,7 +5,8 @@
  *   POST/GET/DELETE /mcp                      MCP Streamable HTTP, Bearer token required
  *   /.well-known/oauth-protected-resource[/mcp], /.well-known/oauth-authorization-server
  *   /authorize, /token, /register, /revoke    OAuth 2.1 for MCP clients (SDK mcpAuthRouter)
- *   GET <OAUTH_REDIRECT_URI path>              Microsoft's redirect back after sign-in
+ *   GET /signin/<id>                           device-code sign-in page (SIGN_IN_METHOD=device_code, default)
+ *   GET <OAUTH_REDIRECT_URI path>              Microsoft's redirect back (SIGN_IN_METHOD=redirect)
  *   GET /connect                               sign in with Microsoft and get a personal key
  *   GET /healthz                               liveness, no auth
  *
@@ -47,7 +48,7 @@ export function readHttpConfig(env = process.env) {
         throw new Error(`PUBLIC_BASE_URL is not a valid URL: ${env.PUBLIC_BASE_URL}`);
     }
     if (publicBaseUrl.pathname !== "/" || publicBaseUrl.search || publicBaseUrl.hash) {
-        throw new Error("PUBLIC_BASE_URL must be an origin only, e.g. https://203-0-113-10.sslip.io");
+        throw new Error("PUBLIC_BASE_URL must be an origin only, e.g. https://spmcp.bushlawgrp.com");
     }
     const tenantId = env.TENANT_ID.trim();
     if (MULTI_TENANT.has(tenantId.toLowerCase())) {
@@ -55,11 +56,16 @@ export function readHttpConfig(env = process.env) {
     }
     const redirectUri = env.OAUTH_REDIRECT_URI?.trim() || new URL("/oauth/callback", publicBaseUrl).href;
     const callbackPath = new URL(redirectUri).pathname || "/";
-    if (["/mcp", "/authorize", "/token", "/register", "/revoke", "/connect", "/healthz"].includes(callbackPath)) {
+    if (["/mcp", "/authorize", "/token", "/register", "/revoke", "/connect", "/healthz"].includes(callbackPath) || callbackPath.startsWith("/signin/")) {
         throw new Error(`OAUTH_REDIRECT_URI path ${callbackPath} collides with a connector endpoint`);
+    }
+    const signInMethod = (env.SIGN_IN_METHOD?.trim() || "device_code").toLowerCase().replace("-", "_");
+    if (!["device_code", "redirect"].includes(signInMethod)) {
+        throw new Error(`SIGN_IN_METHOD must be "device_code" (default) or "redirect"; got "${env.SIGN_IN_METHOD}"`);
     }
     return {
         publicBaseUrl,
+        signInMethod,
         tenantId,
         clientId: env.CLIENT_ID.trim(),
         clientSecret: env.OAUTH_CLIENT_SECRET?.trim() || undefined,
@@ -79,17 +85,67 @@ export function readHttpConfig(env = process.env) {
 function escapeHtml(value) {
     return String(value).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
 }
-function sendPage(res, status, title, bodyHtml) {
+function sendPage(res, status, title, bodyHtml, { refreshSeconds } = {}) {
     res.status(status);
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
-    res.type("html").send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    const refresh = refreshSeconds ? `<meta http-equiv="refresh" content="${Number(refreshSeconds)}">` : "";
+    res.type("html").send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${refresh}
 <title>${escapeHtml(title)}</title><style>
 body{font:16px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;max-width:720px;margin:40px auto;padding:0 16px;color:#1d1d1f;background:#fff}
 @media (prefers-color-scheme:dark){body{color:#e8e8e8;background:#161616}code,pre{background:#262626!important}}
 code,pre{background:#f2f2f2;border-radius:6px;padding:2px 6px;word-break:break-all}pre{padding:12px;white-space:pre-wrap}
-.warn{border-left:4px solid #c27c0e;padding-left:12px}</style></head><body><h1>${escapeHtml(title)}</h1>${bodyHtml}</body></html>`);
+.warn{border-left:4px solid #c27c0e;padding-left:12px}.code{font:600 2em/1.2 ui-monospace,Menlo,monospace;letter-spacing:.12em}</style></head><body><h1>${escapeHtml(title)}</h1>${bodyHtml}</body></html>`);
+}
+function personalKeyPage(outcome, mcpUrl) {
+    return `
+<p>Signed in as <strong>${escapeHtml(outcome.user.username)}</strong>. This is your personal connector key. It is shown once; copy it now.</p>
+<pre>${escapeHtml(outcome.personalKey)}</pre>
+<p>It expires on ${escapeHtml(new Date(outcome.expiresAt).toUTCString())}.</p>
+<h2>Add it to Grok Bot</h2>
+<p>Tell Grok Bot in chat to add a custom remote MCP server:</p>
+<pre>Name: SharePoint
+URL: ${escapeHtml(mcpUrl.href)}
+Header: Authorization: Bearer ${escapeHtml(outcome.personalKey)}</pre>
+<p class="warn">Anyone holding this key can use SharePoint and OneDrive as you, with your permissions. Don't share it. To revoke it (and every other connection you have), run the connector's <code>logout</code> tool.</p>`;
+}
+function deviceCodePage(pending) {
+    const purpose = pending.kind === "mcp" ? "connect Grok Bot (or another MCP client) to SharePoint" : "get a personal SharePoint connector key";
+    return `
+<p>To ${purpose} as yourself:</p>
+<ol>
+<li>Open <a href="${escapeHtml(pending.verificationUri)}" target="_blank" rel="noopener noreferrer">${escapeHtml(pending.verificationUri)}</a></li>
+<li>Enter this code:<p class="code">${escapeHtml(pending.userCode)}</p></li>
+<li>Sign in with your firm Microsoft account. Microsoft will name the app <strong>Grok Bot SharePoint MCP</strong>.</li>
+</ol>
+<p>Keep this page open: it continues by itself within a few seconds of your sign-in. The code expires at ${escapeHtml(new Date(pending.expiresAt).toUTCString())}.</p>
+<p class="warn">Only enter this code if you started this connection yourself. If someone sent you a code or this link, don't use it: whoever opened this page would get access to your SharePoint and OneDrive.</p>`;
+}
+/** Small per-IP limiter for the public sign-in starter page (/authorize is limited by the SDK). */
+function perIpLimit({ windowMs, max }) {
+    const hits = new Map();
+    return (req, res, next) => {
+        const now = Date.now();
+        const key = req.ip ?? "unknown";
+        const entry = hits.get(key);
+        if (!entry || entry.resetAt <= now) {
+            if (hits.size > 10000) {
+                for (const [ip, e] of hits)
+                    if (e.resetAt <= now)
+                        hits.delete(ip);
+            }
+            hits.set(key, { count: 1, resetAt: now + windowMs });
+            next();
+            return;
+        }
+        if (++entry.count > max) {
+            res.setHeader("Retry-After", String(Math.ceil((entry.resetAt - now) / 1000)));
+            sendPage(res, 429, "Too many sign-in attempts", "<p>Wait a few minutes, then try again.</p>");
+            return;
+        }
+        next();
+    };
 }
 function jsonRpcError(res, status, code, message) {
     res.status(status).json({ jsonrpc: "2.0", error: { code, message }, id: null });
@@ -121,6 +177,8 @@ export async function startHttpServer({ createMcpServer, version, env = process.
     provider = new ConnectorAuthProvider({
         store,
         upstream,
+        signInMethod: config.signInMethod,
+        publicBaseUrl: config.publicBaseUrl,
         personalKeyTtlDays: config.personalKeyTtlDays,
         onSignedIn: (userKey, signedIn) => {
             const manager = managerFor(userKey);
@@ -172,16 +230,7 @@ export async function startHttpServer({ createMcpServer, version, env = process.
                 res.redirect(302, outcome.redirect);
                 return;
             }
-            sendPage(res, 200, "SharePoint connector key", `
-<p>Signed in as <strong>${escapeHtml(outcome.user.username)}</strong>. This is your personal connector key. It is shown once; copy it now.</p>
-<pre>${escapeHtml(outcome.personalKey)}</pre>
-<p>It expires on ${escapeHtml(new Date(outcome.expiresAt).toUTCString())}.</p>
-<h2>Add it to Grok Bot</h2>
-<p>Tell Grok Bot in chat to add a custom remote MCP server:</p>
-<pre>Name: SharePoint
-URL: ${escapeHtml(mcpUrl.href)}
-Header: Authorization: Bearer ${escapeHtml(outcome.personalKey)}</pre>
-<p class="warn">Anyone holding this key can use SharePoint and OneDrive as you, with your permissions. Don't share it. To revoke it (and every other connection you have), run the connector's <code>logout</code> tool.</p>`);
+            sendPage(res, 200, "SharePoint connector key", personalKeyPage(outcome, mcpUrl));
         }
         catch (error) {
             logger.error("Sign-in callback failed", error);
@@ -189,9 +238,37 @@ Header: Authorization: Bearer ${escapeHtml(outcome.personalKey)}</pre>
             sendPage(res, 400, "Sign-in failed", `<p>${escapeHtml(message)}</p><p><a href="/connect">Try again</a></p>`);
         }
     });
-    app.get("/connect", (_req, res) => {
-        res.setHeader("Cache-Control", "no-store");
-        res.redirect(302, provider.beginPersonalKeySignIn());
+    // Device-code sign-in page: shows the code, refreshes itself, and continues once Microsoft confirms.
+    app.get("/signin/:id", async (req, res) => {
+        try {
+            const state = await provider.checkDeviceSignIn(req.params.id);
+            if (state.status === "pending") {
+                sendPage(res, 200, "Sign in with Microsoft", deviceCodePage(state), { refreshSeconds: Math.min(Math.max(state.intervalSeconds, 3), 15) });
+                return;
+            }
+            if (state.outcome.redirect) {
+                res.setHeader("Cache-Control", "no-store");
+                res.redirect(302, state.outcome.redirect);
+                return;
+            }
+            sendPage(res, 200, "SharePoint connector key", personalKeyPage(state.outcome, mcpUrl));
+        }
+        catch (error) {
+            logger.error("Device sign-in failed", error);
+            const message = error instanceof SignInError ? error.message : `Sign-in could not be completed: ${error?.message ?? error}`;
+            sendPage(res, 400, "Sign-in failed", `<p>${escapeHtml(message)}</p><p><a href="/connect">Start again</a></p>`);
+        }
+    });
+    app.get("/connect", perIpLimit({ windowMs: 15 * 60 * 1000, max: 10 }), async (_req, res) => {
+        try {
+            const url = await provider.beginPersonalKeySignIn();
+            res.setHeader("Cache-Control", "no-store");
+            res.redirect(302, url);
+        }
+        catch (error) {
+            logger.error("Could not start Microsoft sign-in", error);
+            sendPage(res, 502, "Sign-in unavailable", `<p>Microsoft sign-in could not start: ${escapeHtml(error?.message ?? error)}</p>`);
+        }
     });
     app.get("/", (_req, res) => {
         sendPage(res, 200, "BBLG SharePoint connector", `
@@ -280,8 +357,8 @@ Header: Authorization: Bearer ${escapeHtml(outcome.personalKey)}</pre>
         const listener = app.listen(config.port, config.host, () => resolve(listener));
         listener.once("error", reject);
     });
-    say(`v${version} listening on ${config.host}:${config.port}; MCP URL ${mcpUrl.href}; Microsoft redirect ${config.redirectUri}`);
-    logger.info("HTTP mode started", { mcpUrl: mcpUrl.href, redirectUri: config.redirectUri, dataDir: config.dataDir });
+    say(`v${version} listening on ${config.host}:${config.port}; MCP URL ${mcpUrl.href}; Microsoft sign-in: ${config.signInMethod === "device_code" ? "device code" : `redirect to ${config.redirectUri}`}`);
+    logger.info("HTTP mode started", { mcpUrl: mcpUrl.href, signInMethod: config.signInMethod, redirectUri: config.redirectUri, dataDir: config.dataDir });
     const shutdown = (signal) => {
         say(`${signal} received, closing ${sessions.size} session(s)`);
         clearInterval(sweeper);

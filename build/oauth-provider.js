@@ -4,10 +4,14 @@
  * /revoke) and requireBearerAuth.
  *
  * MCP clients such as Grok Bot register and run authorization code + PKCE against this server. The
- * actual sign-in is delegated to Microsoft Entra ID: /authorize redirects the user's browser to
- * Microsoft, Microsoft redirects back to OAUTH_REDIRECT_URI, and only then is a code for the MCP
- * client issued. The MCP client never sees a Microsoft token; it gets connector tokens that map to
- * one user's stored Microsoft session.
+ * actual sign-in is delegated to Microsoft Entra ID, in one of two ways (SIGN_IN_METHOD):
+ *   - device_code (default): /authorize sends the browser to this server's /signin/<id> page, which
+ *     shows a code to enter at Microsoft's device sign-in page and continues once Microsoft confirms it.
+ *     The app registration needs no redirect URI for this.
+ *   - redirect: /authorize sends the browser to Microsoft, which redirects back to OAUTH_REDIRECT_URI
+ *     (that URI must be registered on the app).
+ * Only then is a code for the MCP client issued. The MCP client never sees a Microsoft token; it gets
+ * connector tokens that map to one user's stored Microsoft session.
  *
  * Two ways to hold a connector credential:
  *   - OAuth access token ("bmat_…", 1 hour) + rotating refresh token ("bmrt_…", 90 days)
@@ -16,7 +20,7 @@
  * Only SHA-256 hashes of connector credentials are stored.
  */
 import crypto from "node:crypto";
-import { InvalidGrantError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { InvalidGrantError, InvalidTokenError, ServerError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { base64url, pkcePair } from "./entra-upstream.js";
 import { logger } from "./logger.js";
 export const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
@@ -45,15 +49,24 @@ export class ConnectorAuthProvider {
     upstream;
     personalKeyTtlMs;
     onSignedIn;
-    /** In-flight Microsoft sign-ins, keyed by the `state` sent to Microsoft. Memory only. */
+    signInMethod;
+    publicBaseUrl;
+    /** In-flight redirect sign-ins, keyed by the `state` sent to Microsoft. Memory only. */
     pending = new Map();
+    /** In-flight device-code sign-ins, keyed by the secret id in the /signin/<id> page URL. Memory only. */
+    deviceFlows = new Map();
     /** Issued authorization codes awaiting exchange. Memory only, single use, 10 minutes. */
     codes = new Map();
-    constructor({ store, upstream, personalKeyTtlDays = 180, onSignedIn }) {
+    constructor({ store, upstream, personalKeyTtlDays = 180, onSignedIn, signInMethod = "device_code", publicBaseUrl }) {
         this.store = store;
         this.upstream = upstream;
         this.personalKeyTtlMs = personalKeyTtlDays * 24 * 60 * 60 * 1000;
         this.onSignedIn = onSignedIn;
+        this.signInMethod = signInMethod;
+        this.publicBaseUrl = publicBaseUrl;
+        if (signInMethod === "device_code" && !publicBaseUrl) {
+            throw new Error("Device-code sign-in needs the public base URL for its sign-in page");
+        }
     }
     get clientsStore() {
         return {
@@ -70,33 +83,138 @@ export class ConnectorAuthProvider {
             },
         };
     }
-    /** MCP client's /authorize: remember the request and send the browser to Microsoft. */
+    /** MCP client's /authorize: remember the request and send the browser to Microsoft sign-in. */
     async authorize(client, params, res) {
-        const url = this.beginSignIn({
-            kind: "mcp",
-            clientId: client.client_id,
-            redirectUri: params.redirectUri,
-            codeChallenge: params.codeChallenge,
-            state: params.state,
-            scopes: params.scopes ?? [],
-            resource: params.resource?.href,
-        });
+        let url;
+        try {
+            url = await this.beginSignIn({
+                kind: "mcp",
+                clientId: client.client_id,
+                redirectUri: params.redirectUri,
+                codeChallenge: params.codeChallenge,
+                state: params.state,
+                scopes: params.scopes ?? [],
+                resource: params.resource?.href,
+            });
+        }
+        catch (error) {
+            logger.error("Could not start Microsoft sign-in", error);
+            // An OAuthError is sent back to the MCP client's redirect URI with this description.
+            throw new ServerError(`Microsoft sign-in could not start: ${error?.message ?? error}`);
+        }
         res.redirect(302, url);
     }
     /** /connect page: Microsoft sign-in that ends with a personal key instead of an OAuth code. */
     beginPersonalKeySignIn() {
         return this.beginSignIn({ kind: "key" });
     }
-    beginSignIn(request) {
+    /** Starts a Microsoft sign-in and returns the URL to send the person's browser to. */
+    async beginSignIn(request) {
         this.prune();
+        if (this.signInMethod === "device_code") {
+            if (this.deviceFlows.size >= MAX_PENDING) {
+                this.deviceFlows.delete(this.deviceFlows.keys().next().value);
+            }
+            const device = await this.upstream.startDeviceCode();
+            const id = newSecret("dc");
+            this.deviceFlows.set(id, {
+                request,
+                deviceCode: device.deviceCode,
+                userCode: device.userCode,
+                verificationUri: device.verificationUri,
+                expiresAt: Math.min(device.expiresAt, Date.now() + PENDING_SIGN_IN_TTL_MS),
+                intervalMs: device.intervalMs,
+                nextPollAt: 0,
+                inFlight: null,
+            });
+            return new URL(`/signin/${id}`, this.publicBaseUrl).href;
+        }
         if (this.pending.size >= MAX_PENDING) {
-            const oldest = this.pending.keys().next().value;
-            this.pending.delete(oldest);
+            this.pending.delete(this.pending.keys().next().value);
         }
         const { verifier, challenge } = pkcePair();
         const state = newSecret("st");
         this.pending.set(state, { ...request, verifier, createdAt: Date.now() });
         return this.upstream.authorizeUrl({ state, codeChallenge: challenge });
+    }
+    /**
+     * The /signin/<id> page of a device-code sign-in. Polls Microsoft at most once per its interval and
+     * returns { status: "pending", userCode, verificationUri, expiresAt, intervalSeconds } until the
+     * person has entered the code and signed in, then { status: "done", outcome } exactly once.
+     */
+    async checkDeviceSignIn(id) {
+        const flow = this.deviceFlows.get(id);
+        if (!flow) {
+            throw new SignInError("This sign-in link has expired or was already used. Start the connection again.");
+        }
+        if (Date.now() > flow.expiresAt) {
+            this.deviceFlows.delete(id);
+            return this.failDeviceSignIn(flow, "expired_token", "The code expired before sign-in finished. Start the connection again.");
+        }
+        if (!flow.inFlight && Date.now() >= flow.nextPollAt) {
+            flow.inFlight = (async () => {
+                try {
+                    const result = await this.upstream.pollDeviceCode(flow.deviceCode);
+                    if (result.pending) {
+                        if (result.slowDown)
+                            flow.intervalMs += 5000;
+                        flow.nextPollAt = Date.now() + flow.intervalMs;
+                    }
+                    else {
+                        flow.signedIn = result;
+                    }
+                }
+                catch (error) {
+                    if (error?.code) {
+                        flow.error = error; // Microsoft's answer (declined, expired, wrong tenant...): final
+                    }
+                    else {
+                        logger.warn("Device sign-in poll failed; will retry", error);
+                        flow.nextPollAt = Date.now() + flow.intervalMs;
+                    }
+                }
+                finally {
+                    flow.inFlight = null;
+                }
+            })();
+        }
+        if (flow.inFlight)
+            await flow.inFlight;
+        if (!this.deviceFlows.has(id)) {
+            throw new SignInError("This sign-in was already completed in another tab.");
+        }
+        if (flow.error) {
+            this.deviceFlows.delete(id);
+            const code = flow.error.code;
+            const message = code === "authorization_declined" ? "Sign-in was declined at Microsoft."
+                : code === "expired_token" ? "The code expired before sign-in finished. Start the connection again."
+                    : String(flow.error.message ?? flow.error);
+            return this.failDeviceSignIn(flow, code, message);
+        }
+        if (flow.signedIn) {
+            this.deviceFlows.delete(id);
+            return { status: "done", outcome: await this.finishSignIn(flow.request, flow.signedIn) };
+        }
+        return {
+            status: "pending",
+            kind: flow.request.kind,
+            userCode: flow.userCode,
+            verificationUri: flow.verificationUri,
+            expiresAt: flow.expiresAt,
+            intervalSeconds: Math.ceil(flow.intervalMs / 1000),
+        };
+    }
+    /** A failed device sign-in goes back to the MCP client as an OAuth error, or is shown on the page. */
+    failDeviceSignIn(flow, code, message) {
+        if (flow.request.kind === "mcp") {
+            const target = new URL(flow.request.redirectUri);
+            target.searchParams.set("error", code === "authorization_declined" ? "access_denied" : "server_error");
+            target.searchParams.set("error_description", message);
+            if (flow.request.state)
+                target.searchParams.set("state", flow.request.state);
+            return { status: "done", outcome: { redirect: target.href } };
+        }
+        throw new SignInError(message);
     }
     /**
      * Microsoft's redirect back to OAUTH_REDIRECT_URI. Returns what the HTTP layer should do:
@@ -124,7 +242,13 @@ export class ConnectorAuthProvider {
         if (typeof query.code !== "string" || !query.code) {
             throw new SignInError("Microsoft did not return an authorization code.");
         }
-        const signedIn = await this.upstream.redeemCode(query.code, request.verifier);
+        return this.finishSignIn(request, await this.upstream.redeemCode(query.code, request.verifier));
+    }
+    /**
+     * Stores the signed-in user's Microsoft session and produces what the browser gets next:
+     * { redirect } back to the MCP client with a connector code, or { personalKey } for /connect.
+     */
+    async finishSignIn(request, signedIn) {
         const { identity } = signedIn;
         await this.store.mutate((data) => {
             const existing = data.users[identity.userKey] ?? { createdAt: Date.now() };
@@ -282,6 +406,10 @@ export class ConnectorAuthProvider {
         for (const [code, record] of this.codes) {
             if (record.expiresAt <= now)
                 this.codes.delete(code);
+        }
+        for (const [id, flow] of this.deviceFlows) {
+            if (flow.expiresAt <= now && !flow.inFlight)
+                this.deviceFlows.delete(id);
         }
     }
     /** Periodic cleanup of expired credentials on disk. */

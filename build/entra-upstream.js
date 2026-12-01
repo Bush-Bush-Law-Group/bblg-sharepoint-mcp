@@ -1,7 +1,8 @@
 /**
- * Microsoft Entra ID sign-in for the hosted (HTTP) mode: authorization code + PKCE, then refresh-token
- * redemption per user. The app registration is used as a public client by default (no secret, same as
- * the firm's desktop setup); set OAUTH_CLIENT_SECRET to use it as a confidential client instead.
+ * Microsoft Entra ID sign-in for the hosted (HTTP) mode: either device code (default; needs no redirect
+ * URI on the app registration) or authorization code + PKCE (needs the server's callback registered),
+ * then refresh-token redemption per user. The app registration is used as a public client by default
+ * (no secret, same as the firm's desktop setup); OAUTH_CLIENT_SECRET makes it a confidential client.
  *
  * Tokens come straight from the token endpoint over TLS, so the ID token's claims are read without a
  * signature check (OpenID Connect Core 3.1.3.7), but its audience and tenant are always checked.
@@ -79,6 +80,51 @@ export class EntraUpstream {
             code_verifier: codeVerifier,
             scope: this.signInScope,
         });
+        return this.signedInFrom(json);
+    }
+    /**
+     * Device-code sign-in (RFC 8628): no redirect back to this server, so the app registration needs
+     * no redirect URI for it, only "Allow public client flows". Returns the code the person enters at
+     * Microsoft's verification page and the device code to poll with.
+     */
+    async startDeviceCode() {
+        const json = await this.post({ scope: this.signInScope }, "devicecode");
+        if (!json.device_code || !json.user_code) {
+            throw new Error("Microsoft did not return a device code");
+        }
+        return {
+            deviceCode: json.device_code,
+            userCode: json.user_code,
+            verificationUri: json.verification_uri || json.verification_url || "https://microsoft.com/devicelogin",
+            expiresAt: Date.now() + Number(json.expires_in ?? 900) * 1000,
+            intervalMs: Math.max(1, Number(json.interval ?? 5)) * 1000,
+        };
+    }
+    /**
+     * One poll of a device-code sign-in. Returns { pending: true, slowDown } while the person has not
+     * finished, the signed-in result once they have, and throws for a declined or expired code.
+     */
+    async pollDeviceCode(deviceCode) {
+        let json;
+        try {
+            json = await this.post({ grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: deviceCode });
+        }
+        catch (error) {
+            if (error?.code === "authorization_pending")
+                return { pending: true, slowDown: false };
+            if (error?.code === "slow_down")
+                return { pending: true, slowDown: true };
+            throw error;
+        }
+        try {
+            return this.signedInFrom(json);
+        }
+        catch (error) {
+            error.code ??= "invalid_identity"; // final: retrying would not change the account
+            throw error;
+        }
+    }
+    signedInFrom(json) {
         if (!json.refresh_token) {
             throw new Error("Microsoft did not return a refresh token; the offline_access permission is required");
         }
@@ -132,11 +178,11 @@ export class EntraUpstream {
             throw new Error("This connector only accepts accounts from the configured Microsoft tenant");
         }
     }
-    async post(fields) {
+    async post(fields, kind = "token") {
         const body = new URLSearchParams({ client_id: this.clientId, ...fields });
-        if (this.clientSecret)
+        if (this.clientSecret && kind === "token")
             body.set("client_secret", this.clientSecret);
-        const response = await this.fetchImpl(this.endpoint("token"), {
+        const response = await this.fetchImpl(this.endpoint(kind), {
             method: "POST",
             headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
             body: body.toString(),
